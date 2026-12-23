@@ -51,6 +51,7 @@
         if (/\*\*Тип:\*\*/.test(item)) {
           q.rawType = clean((item.match(/\*\*Тип:\*\*\s*([^·]+)/) || [])[1]);
           var d = item.match(/\*\*Сложность:\*\*\s*(\d)/); if (d) q.diff = +d[1];
+          if (/\*\*Раздел:\*\*\s*Linux/i.test(item)) q.linux = true;
           var w = item.match(/⚠\s*моя ошибка\s*(?:\((.*)\))?\s*$/);
           if (w) q.mistake = clean(w[1] || '') || 'да';
           lastField = null;
@@ -71,9 +72,62 @@
     });
 
     var all = [];
-    blocks.forEach(function (b) { b.questions.forEach(function (x) { prepare(x); all.push(x); }); });
+    blocks.forEach(function (b) {
+      var lb = LINUX_RE.test(b.title);
+      b.questions.forEach(function (x) { prepare(x); if (lb) x.linux = true; all.push(x); });
+    });
     blocks = blocks.filter(function (b) { return b.questions.length; });
     return { blocks: blocks, ideas: ideas, questions: all, updated: updated };
+  }
+  // Блок урока считается «Linux», если в названии есть одно из этих слов.
+  // Отдельный вопрос из другого блока: дописать в строку «Тип» — · **Раздел:** Linux
+  var LINUX_RE = /linux|wsl|ubuntu|терминал|bash|apt|sudo|nano|права доступа/i;
+
+  // ================== 1б. Разбор «Шпаргалки команд» ==================
+  // Любая таблица: 1-я колонка — команда/термин, 2-я — что делает/что значит. Заголовок ## — тема.
+  var CHEAT_BLOCK = 'Шпаргалка команд';
+  function parseCheat(md) {
+    var lines = String(md || '').replace(/\r/g, '').split('\n'), section = 'Разное', header = null, items = [];
+    lines.forEach(function (line) {
+      var m;
+      if ((m = line.match(/^##\s+(.*)$/))) { section = clean(m[1]); header = null; return; }
+      if (!/^\s*\|/.test(line)) { header = null; return; }
+      var cells = line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(function (c) { return c.trim(); });
+      if (cells.every(function (c) { return /^:?-{2,}:?$/.test(c) || !c; })) return;
+      if (!header) { header = cells; return; }
+      var term = cells[0].replace(/`/g, '').trim(), def = clean(cells[1] || '').replace(/`/g, '').trim();
+      if (!term || !def) return;
+      items.push({ section: section, term: term, def: def, h0: header[0] || 'Команда', h1: header[1] || '' });
+    });
+    var defCount = {};
+    items.forEach(function (it) { defCount[norm(it.def)] = (defCount[norm(it.def)] || 0) + 1; });
+    return items.map(function (it) {
+      var does = /делает/i.test(it.h1);
+      return {
+        id: 'К:' + it.term, kind: 'cheat', block: CHEAT_BLOCK, section: it.section, linux: true,
+        term: it.term, def: it.def, isCmd: /команд/i.test(it.h0), canReverse: defCount[norm(it.def)] === 1,
+        text: (does ? 'Что делает «' : 'Что значит «') + it.term + '»?',
+        diff: 1, mistake: null, options: [], answer: '', why: '', trap: ''
+      };
+    });
+  }
+  // Перед показом карточки: случайно «команда → описание» или «описание → команда», 3 неверных варианта.
+  function prepCheat(q) {
+    var pool = BANK.questions.filter(function (x) { return x.kind === 'cheat' && x !== q; });
+    var reverse = q.canReverse && Math.random() < 0.5, field = reverse ? 'term' : 'def';
+    var same = shuffle(pool.filter(function (x) { return x.section === q.section; }));
+    var other = shuffle(pool.filter(function (x) { return x.section !== q.section; }));
+    var seen = {}; seen[norm(q[field])] = 1;
+    var wrong = [];
+    same.concat(other).forEach(function (x) { if (wrong.length < 3 && !seen[norm(x[field])]) { seen[norm(x[field])] = 1; wrong.push(x[field]); } });
+    var opts = shuffle([{ text: q[field], correct: true }].concat(wrong.map(function (t) { return { text: t, correct: false }; })));
+    q.options = opts.map(function (o, i) { return { letter: 'АБВГ'[i], text: o.text, correct: o.correct }; });
+    // в описании не должно быть подсказки: «Дерево папок (нужно поставить tree)» → «… поставить ___»
+    var w = q.term.split(/\s+/)[0], hint = w.length >= 3 ? q.def.split(w).join('___') : q.def;
+    q.text = reverse ? (q.isCmd ? 'Какая команда: «' + hint + '»?' : 'Что это: «' + hint + '»?')
+                     : (q.text.indexOf('Что значит') === 0 ? 'Что значит «' : 'Что делает «') + q.term + '»?';
+    q.answer = q.term + ' — ' + q.def;
+    q.why = 'тема «' + q.section + '» в шпаргалке команд.';
   }
 
   // Определяем, как показывать вопрос. Если не получилось разобрать — «открытый» (карточка).
@@ -105,7 +159,7 @@
 
   var KIND_NAMES = {
     single: 'Выбор одного', multi: 'Выбор нескольких', calc: 'Расчёт', order: 'По порядку',
-    match: 'Сопоставление', sort: 'Сортировка', open: 'Открытый'
+    match: 'Сопоставление', sort: 'Сортировка', open: 'Открытый', cheat: 'Команда'
   };
 
   // ================== 2. Прогресс (localStorage) ==================
@@ -189,7 +243,14 @@
 
   // ================== 3. Утилиты ==================
 
-  var BANK = parseBank(window.BANK_MD || '');
+  function buildBank(md, cheatMd) {
+    var b = parseBank(md || '');
+    var cheat = parseCheat(cheatMd || '');
+    if (cheat.length) { b.blocks.push({ title: CHEAT_BLOCK, questions: cheat }); b.questions = b.questions.concat(cheat); }
+    b.cheatCount = cheat.length;
+    return b;
+  }
+  var BANK = buildBank(window.BANK_MD, window.CHEAT_MD);
   var app = document.getElementById('app');
 
   function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
@@ -315,7 +376,7 @@
     inp.onchange = function () {
       var f = inp.files[0]; if (!f) return;
       var rd = new FileReader();
-      rd.onload = function () { window.BANK_MD = rd.result; BANK = parseBank(rd.result); setMeta(); route(); };
+      rd.onload = function () { window.BANK_MD = rd.result; BANK = buildBank(rd.result, window.CHEAT_MD); setMeta(); route(); };
       rd.readAsText(f, 'utf-8');
     };
     inp.click();
@@ -327,7 +388,7 @@
 
   // ================== 5. Тесты: выбор ==================
 
-  var filt = { block: 'all', kinds: {}, onlyMistakes: false, count: 10 };
+  var filt = { block: 'all', kinds: {}, onlyMistakes: false, linux: false, count: 10 };
 
   function viewTests() {
     var qs = BANK.questions;
@@ -338,7 +399,7 @@
       var anyKind = Object.keys(filt.kinds).some(function (k) { return filt.kinds[k]; });
       return qs.filter(function (q) {
         return (filt.block === 'all' || q.block === filt.block) &&
-          (!anyKind || filt.kinds[q.kind]) && (!filt.onlyMistakes || q.mistake);
+          (!anyKind || filt.kinds[q.kind]) && (!filt.onlyMistakes || q.mistake) && (!filt.linux || q.linux);
       });
     }
     function draw() {
@@ -355,6 +416,7 @@
           '</div></div>' +
           '<div class="filter-row"><div class="lbl">Особые</div><div class="chips">' +
             chip('mist', '1', '⚠ Только мои ошибки', filt.onlyMistakes) +
+            chip('linux', '1', 'Только Linux', filt.linux) +
           '</div></div>' +
           '<div class="filter-row"><div class="lbl">Сколько</div><div class="chips">' +
             [5, 10, 20, 0].map(function (n) { return chip('count', String(n), n ? String(n) : 'Все', filt.count === n); }).join('') +
@@ -365,7 +427,7 @@
         '<h2>Вопросы</h2><div class="card qlist" style="padding:6px 16px">' +
           (sel.map(function (q) {
             var s = status(q.id);
-            return '<div class="qitem"><span class="dot ' + s + '" title="' + STATUS_NAMES[s] + '"></span><span class="id">' + esc(q.id) + '</span>' +
+            return '<div class="qitem"><span class="dot ' + s + '" title="' + STATUS_NAMES[s] + '"></span><span class="id">' + esc(dispId(q)) + '</span>' +
               '<span class="txt">' + esc(q.text) + '</span>' + (q.mistake ? '<span class="tag warn">⚠</span>' : '') +
               '<span class="tag">' + KIND_NAMES[q.kind] + '</span></div>';
           }).join('') || '<div class="empty">Ничего не подходит под фильтр</div>') +
@@ -377,6 +439,7 @@
           if (t === 'block') filt.block = v;
           if (t === 'kind') filt.kinds[v] = !filt.kinds[v];
           if (t === 'mist') filt.onlyMistakes = !filt.onlyMistakes;
+          if (t === 'linux') filt.linux = !filt.linux;
           if (t === 'count') filt.count = +v;
           draw();
         };
@@ -397,7 +460,7 @@
 
   function startSession(list, title) {
     if (!list.length) return;
-    session = { list: list, i: 0, results: [], title: title };
+    session = { list: list, i: 0, results: [], title: title, from: /^#?linux/.test(location.hash) || (/^#?session/.test(location.hash) && session && session.from === 'linux') ? 'linux' : 'tests' };
     if (location.hash !== '#session') location.hash = '#session'; else viewSession();
   }
 
@@ -405,12 +468,13 @@
     if (!session) { location.hash = '#tests'; return; }
     if (session.i >= session.list.length) return viewResult();
     var q = session.list[session.i], n = session.list.length;
+    if (q.kind === 'cheat') prepCheat(q);
     app.innerHTML =
-      '<div class="session-top"><a class="back" style="margin:0" href="#tests">✕ Выйти</a>' +
+      '<div class="session-top"><a class="back" style="margin:0" href="#' + session.from + '">✕ Выйти</a>' +
       '<div class="bar"><i class="m" style="width:' + (session.i / n * 100) + '%"></i></div>' +
       '<span class="muted">' + (session.i + 1) + ' / ' + n + '</span></div>' +
       '<div class="card qcard' + (q.mistake ? ' is-mistake' : '') + '">' +
-        '<div class="qmeta"><span class="tag">' + esc(q.id) + '</span><span class="tag">' + esc(shortBlock(q.block)) + '</span>' +
+        '<div class="qmeta"><span class="tag">' + esc(dispId(q)) + '</span><span class="tag">' + esc(shortBlock(q.block)) + '</span>' +
         '<span class="tag">' + KIND_NAMES[q.kind] + '</span><span class="tag">' + '●'.repeat(q.diff) + '<span style="opacity:.3">' + '●'.repeat(Math.max(0, 3 - q.diff)) + '</span></span>' +
         (q.mistake ? '<span class="tag warn">⚠ моя ошибка</span>' : '') + '</div>' +
         '<p class="qtext">' + esc(q.text) + '</p>' +
@@ -443,6 +507,7 @@
   }
 
   var RENDER = {
+    cheat: function (q, body, acts) { RENDER.single(q, body, acts); },
     single: function (q, body, acts) {
       q.options.forEach(function (o) {
         var b = el('<button class="opt"><span class="letter">' + esc(o.letter) + '</span><span>' + esc(o.text) + '</span></button>');
@@ -586,14 +651,74 @@
       '<h1>' + (p >= 80 ? 'Отлично!' : p >= 50 ? 'Неплохо' : 'Есть над чем поработать') + '</h1>' +
       '<p class="sub">' + esc(s.title) + ': ' + ok + ' из ' + n + ' (' + p + '%)</p>' +
       '<div class="card" style="padding:6px 16px">' + s.results.map(function (r) {
-        return '<div class="qitem"><span class="dot ' + (r.ok ? 'mastered' : 'wrong') + '"></span><span class="id">' + esc(r.q.id) + '</span><span class="txt">' + esc(r.q.text) + '</span>' +
+        return '<div class="qitem"><span class="dot ' + (r.ok ? 'mastered' : 'wrong') + '"></span><span class="id">' + esc(dispId(r.q)) + '</span><span class="txt">' + esc(r.q.text) + '</span>' +
           (r.q.mistake ? '<span class="tag warn">⚠</span>' : '') + '<span class="tag ' + (r.ok ? 'good' : 'bad') + '">' + (r.ok ? 'верно' : 'ошибка') + '</span></div>';
       }).join('') + '</div>' +
       '<div class="row" style="margin-top:20px">' +
         (wrong.length ? '<button class="btn primary" id="again">Повторить ошибки (' + wrong.length + ')</button>' : '') +
-        '<a class="btn" href="#tests">К тестам</a><a class="btn ghost" href="#home">На главную</a></div>';
+        (s.from === 'linux' ? '<a class="btn" href="#linux">К разделу Linux</a>' : '<a class="btn" href="#tests">К тестам</a>') + '<a class="btn ghost" href="#home">На главную</a></div>';
     var a = document.getElementById('again');
     if (a) a.onclick = function () { startSession(shuffle(wrong), 'Работа над ошибками'); };
+  }
+
+  function dispId(q) { return q.kind === 'cheat' ? '$_' : q.id; }
+
+  // ================== 6б. Изучение Linux ==================
+
+  function viewLinux() {
+    var lq = BANK.questions.filter(function (q) { return q.linux && q.kind !== 'cheat'; });
+    var cards = BANK.questions.filter(function (q) { return q.kind === 'cheat'; });
+    var mist = lq.filter(function (q) { return q.mistake; });
+    function done(list) { return list.filter(function (q) { return status(q.id) === 'mastered'; }).length; }
+    var sections = [];
+    cards.forEach(function (c) { if (sections.indexOf(c.section) < 0) sections.push(c.section); });
+
+    app.innerHTML =
+      '<h1>Изучение Linux</h1>' +
+      '<p class="sub">Всё про Linux в одном месте: вопросы с уроков и тест по «Шпаргалке команд». Эти же вопросы попадаются и в общих тестах.</p>' +
+      '<div class="grid stats">' +
+        stat(done(lq) + '<span> / ' + lq.length + '</span>', 'вопросов по Linux освоено', true) +
+        stat(done(cards) + '<span> / ' + cards.length + '</span>', 'команд освоено') +
+        stat(done(mist) + '<span> / ' + mist.length + '</span>', '⚠ мои ошибки по Linux исправлены') +
+        stat(sections.length, 'тем в шпаргалке') +
+      '</div>' +
+      '<h2>Тренировка</h2><div class="row">' +
+        '<button class="btn primary" data-lx="mix">Всё вперемешку · 15</button>' +
+        '<button class="btn" data-lx="q"' + (lq.length ? '' : ' disabled') + '>Вопросы с уроков (' + lq.length + ')</button>' +
+        '<button class="btn" data-lx="cmd"' + (cards.length ? '' : ' disabled') + '>Команды (' + cards.length + ')</button>' +
+        '<button class="btn" data-lx="mist"' + (mist.length ? '' : ' disabled') + '>⚠ Мои ошибки (' + mist.length + ')</button>' +
+      '</div>' +
+      (sections.length ? '<h2>Команды по темам</h2><p class="muted" style="margin-top:-6px">Нажми на тему, чтобы потренировать только её. Тренажёр спрашивает то «что делает команда», то «какая команда это делает».</p><div class="card">' +
+        sections.map(function (s) {
+          var list = cards.filter(function (c) { return c.section === s; }), m = done(list), l = list.filter(function (q) { return status(q.id) === 'learning'; }).length;
+          return '<div class="block-progress" style="cursor:pointer" data-sec="' + esc(s) + '"><div><div class="t">' + esc(s) + '</div><div class="faint" style="font-size:12px">' + plural(list.length, 'команда', 'команды', 'команд') + ' · нажми, чтобы начать</div></div>' +
+            '<div class="bar"><i class="m" style="width:' + (m / list.length * 100) + '%"></i><i class="l" style="width:' + (l / list.length * 100) + '%"></i></div><div class="n">' + m + ' / ' + list.length + '</div></div>';
+        }).join('') + '</div>' : '') +
+      (sections.length ? '<h2>Шпаргалка</h2><div class="card" style="padding:6px 20px">' +
+        sections.map(function (s) {
+          return '<details class="cheat"><summary>' + esc(s) + '</summary>' +
+            cards.filter(function (c) { return c.section === s; }).map(function (c) {
+              return '<div class="cheat-row"><code>' + esc(c.term) + '</code><span>' + esc(c.def) + '</span></div>';
+            }).join('') + '</details>';
+        }).join('') + '</div>' : '<div class="card empty">Шпаргалка команд пока не загружена. Запусти update-bank.bat.</div>') +
+      footer();
+
+    app.querySelectorAll('[data-lx]').forEach(function (b) {
+      b.onclick = function () {
+        var g = b.getAttribute('data-lx');
+        if (g === 'mix') startSession(shuffle(lq.concat(cards)).slice(0, 15), 'Linux вперемешку');
+        if (g === 'q') startSession(shuffle(lq), 'Linux: вопросы с уроков');
+        if (g === 'cmd') startSession(shuffle(cards), 'Linux: команды');
+        if (g === 'mist') startSession(shuffle(mist), 'Linux: мои ошибки');
+      };
+    });
+    app.querySelectorAll('[data-sec]').forEach(function (r) {
+      r.onclick = function () {
+        var s = r.getAttribute('data-sec');
+        startSession(shuffle(cards.filter(function (c) { return c.section === s; })), 'Команды: ' + s);
+      };
+    });
+    bindFooter();
   }
 
   // ================== 7. Схемы ==================
@@ -635,10 +760,11 @@
 
   function route() {
     var h = location.hash.replace(/^#/, ''), i = h.indexOf('-'), part = i > 0 ? [h.slice(0, i), h.slice(i + 1)] : [h];
-    var navKey = part[0] === 'session' ? 'tests' : part[0] === 'diagram' ? 'diagrams' : (part[0] || 'home');
+    var navKey = part[0] === 'session' ? (session && session.from === 'linux' ? 'linux' : 'tests') : part[0] === 'diagram' ? 'diagrams' : (part[0] || 'home');
     document.querySelectorAll('.nav a').forEach(function (a) { a.classList.toggle('active', a.getAttribute('data-route') === navKey); });
     if (part[0] === 'tests') viewTests();
     else if (part[0] === 'session') viewSession();
+    else if (part[0] === 'linux') viewLinux();
     else if (part[0] === 'diagrams') viewDiagrams();
     else if (part[0] === 'diagram') viewDiagram(part[1]);
     else viewHome();

@@ -263,3 +263,13 @@ svg text { font-family: "Segoe UI", system-ui, sans-serif; }
   .qitem .tag:last-child { display: none; }
 }
 textarea.input { font-family: Consolas, monospace; }
+
+/* ---------- шпаргалка ---------- */
+details.cheat { border-top: 1px solid var(--border); padding: 4px 0; }
+details.cheat:first-child { border-top: none; }
+details.cheat summary { cursor: pointer; padding: 10px 0; font-weight: 500; list-style: none; }
+details.cheat summary::before { content: "▸ "; color: var(--accent); }
+details.cheat[open] summary::before { content: "▾ "; }
+.cheat-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 14px; padding: 7px 0 7px 14px; border-top: 1px dashed var(--border); font-size: 14px; }
+.cheat-row code, .qtext code { font-family: Consolas, "Cascadia Mono", monospace; color: var(--accent); overflow-wrap: anywhere; }
+@media (max-width: 520px) { .cheat-row { grid-template-columns: 1fr; gap: 2px; } .nav a { padding: 7px 8px; font-size: 14px; } }
